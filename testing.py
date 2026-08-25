@@ -19,6 +19,9 @@ logger.propagate = False
 
 logger.info("Initializing Customer Demographics ETL Job...")
 
+# Canonical column order enforced across all Bronze DataFrames
+CANONICAL_COLUMNS = ["id", "name", "age"]
+
 try:
     # ==========================================
     # 1. SCHEMA DEFINITIONS
@@ -30,10 +33,12 @@ try:
         StructField("age", IntegerType(), True)
     ])
 
+    # schema2 now uses the same canonical column order as schema1
+    # to make the schema contract explicit and consistent
     schema2 = StructType([
+        StructField("id", IntegerType(), True),
         StructField("name", StringType(), True),
-        StructField("age", IntegerType(), True),
-        StructField("id", IntegerType(), True)
+        StructField("age", IntegerType(), True)
     ])
 
     # ==========================================
@@ -46,11 +51,22 @@ try:
         (3, "Charlie", 30)
     ], schema=schema1)
 
+    # Data tuples reordered to (id, name, age) to match the canonical schema2
     df2_bronze = spark.createDataFrame([
-        ("Dave", 22, 4),
-        ("BotAccount", -5, 5),
-        ("Eve", 28, 6)
+        (4, "Dave", 22),
+        (5, "BotAccount", -5),
+        (6, "Eve", 28)
     ], schema=schema2)
+
+    # Schema validation assertions: catch column order mismatches at extraction
+    # time rather than as a cryptic cast error during the Gold union
+    assert df1_bronze.columns == CANONICAL_COLUMNS, (
+        f"df1_bronze schema mismatch: {df1_bronze.columns}"
+    )
+    assert df2_bronze.columns == CANONICAL_COLUMNS, (
+        f"df2_bronze schema mismatch: {df2_bronze.columns}"
+    )
+    logger.info("Bronze schema validation passed.")
 
     # ==========================================
     # 3. SILVER LAYER (Transformation)
@@ -59,11 +75,29 @@ try:
     df1_silver = df1_bronze.filter("age >= 0")
     df2_silver = df2_bronze.filter("age >= 0")
 
+    # Defensive column reorder guard: explicitly select in canonical order
+    # so the Gold union is safe even if upstream schema definitions drift
+    df1_silver = df1_silver.select(*CANONICAL_COLUMNS)
+    df2_silver = df2_silver.select(*CANONICAL_COLUMNS)
+
+    # Data quality assertions: make filter correctness explicit and auditable
+    assert df1_silver.filter("age < 0").count() == 0, (
+        "df1_silver contains records with negative age after Silver filter"
+    )
+    assert df2_silver.filter("age < 0").count() == 0, (
+        "df2_silver contains records with negative age after Silver filter"
+    )
+    logger.info("Silver data quality validation passed.")
+
     # ==========================================
     # 4. GOLD LAYER (Integration)
     # ==========================================
     logger.info("Integrating Silver tables into Gold layer...")
-    df_gold = df1_silver.union(df2_silver)
+    # unionByName() aligns columns by name rather than position, correctly
+    # matching 'id' to 'id', 'name' to 'name', and 'age' to 'age' regardless
+    # of declaration order. This prevents the CAST_INVALID_INPUT
+    # SparkNumberFormatException (SQLSTATE: 22018) caused by positional union().
+    df_gold = df1_silver.unionByName(df2_silver)
 
     logger.info("Pipeline completed successfully.")
     display(df_gold)
